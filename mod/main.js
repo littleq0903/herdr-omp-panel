@@ -17,6 +17,7 @@ import {
   exec,
   focused,
   layout,
+  nextCommand,
   panes,
   props as blockProps,
   run,
@@ -346,14 +347,49 @@ export default class OmpPanel extends View {
 
     this.inFlight = false;
     this.subInFlight = false;
+    this.closed = false;
+    this.watchGen = 0;
     this.pollTimer = null;
     this.watchHandle = null;
     this.watchedDir = null;
 
     if (checking()) return;
 
+    this.listenCommands(cx);
     this.refresh(cx);
     this.schedulePoll(cx);
+  }
+
+  listenCommands(cx) {
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (!cmd) continue;
+        if (cmd === "overview" || cmd === "subagents" || cmd === "assigns" || cmd === "thread") {
+          this.selectedSubagent = null;
+          this.showSessionPicker = false;
+          this.expanded.clear();
+          this.tab = cmd;
+          cx.notify();
+        } else if (cmd === "refresh") {
+          this.refresh(cx);
+        } else if (cmd === "open_subagent") {
+          const first = (this.data?.subagents || []).find((s) => s.hasSessionFile) || this.data?.subagents?.[0];
+          if (first) this.openSubagent(cx, first);
+        } else if (cmd === "expand_assign") {
+          this.selectedSubagent = null;
+          this.expanded.clear();
+          this.tab = "assigns";
+          this.assignFilter = "assign";
+          const assigns = [...(this.data?.assigns || [])].reverse().filter((a) => a.kind === "assign");
+          if (assigns[0]) this.expanded.add(assigns[0].id);
+          cx.notify();
+        } else if (cmd === "back") {
+          this.selectedSubagent = null;
+          cx.notify();
+        }
+      }
+    });
   }
 
   scriptPath() {
@@ -361,7 +397,7 @@ export default class OmpPanel extends View {
   }
 
   schedulePoll(cx) {
-    if (this.pollTimer) return;
+    if (this.pollTimer || this.closed) return;
     const isWorking =
       this.data?.terminalStatus === "working" ||
       (this.data?.runningTools?.length ?? 0) > 0 ||
@@ -369,6 +405,7 @@ export default class OmpPanel extends View {
     const delay = isWorking ? ACTIVE_POLL_MS : IDLE_POLL_MS;
     this.pollTimer = cx.timer.after(delay, (cx) => {
       this.pollTimer = null;
+      if (this.closed) return;
       const win = appWindow();
       if (win && !win.visible) return;
       this.refresh(cx);
@@ -380,7 +417,7 @@ export default class OmpPanel extends View {
   }
 
   ensureWatch(cx, dir) {
-    if (!dir || dir === this.watchedDir || checking()) return;
+    if (!dir || dir === this.watchedDir || checking() || this.closed) return;
     if (this.watchHandle) {
       try {
         this.watchHandle.cancel();
@@ -388,8 +425,9 @@ export default class OmpPanel extends View {
       this.watchHandle = null;
     }
     this.watchedDir = dir;
+    const gen = ++this.watchGen;
     cx.spawn(async (cx) => {
-      while (this.watchedDir === dir) {
+      while (!this.closed && this.watchGen === gen && this.watchedDir === dir) {
         const win = appWindow();
         if (win && !win.visible) {
           await cx.sleep(1500);
@@ -399,7 +437,8 @@ export default class OmpPanel extends View {
           const w = watchFolder(dir);
           this.watchHandle = w;
           const changed = await w;
-          if (this.watchedDir !== dir) break;
+          if (this.watchHandle === w) this.watchHandle = null;
+          if (this.closed || this.watchGen !== gen || this.watchedDir !== dir) break;
           if (Array.isArray(changed) && changed.length > 0) {
             this.refresh(cx);
             if (this.selectedSubagent?.jsonlPath) {
@@ -408,6 +447,7 @@ export default class OmpPanel extends View {
           }
           await cx.sleep(250);
         } catch {
+          if (this.closed || this.watchGen !== gen) break;
           await cx.sleep(3000);
         }
       }
@@ -415,6 +455,14 @@ export default class OmpPanel extends View {
   }
 
   async close() {
+    this.closed = true;
+    this.watchGen += 1;
+    if (this.pollTimer) {
+      try {
+        this.pollTimer.cancel?.();
+      } catch {}
+      this.pollTimer = null;
+    }
     if (this.watchHandle) {
       try {
         this.watchHandle.cancel();
@@ -425,7 +473,7 @@ export default class OmpPanel extends View {
   }
 
   refresh(cx) {
-    if (checking() || this.inFlight) return;
+    if (checking() || this.inFlight || this.closed) return;
     const fctx = getFocusedContext();
     this.inFlight = true;
     if (!this.data) this.loading = true;
